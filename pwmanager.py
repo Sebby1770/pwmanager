@@ -1,11 +1,14 @@
-"""Advanced local password manager (single-file edition).
+#!/usr/bin/env python3
+"""Local password manager (single-file edition).
 
 Features
 --------
 - Master password unlocks an encrypted JSON vault
 - Argon2id key derivation (falls back to PBKDF2 if argon2-cffi missing)
-- Fernet (AES-128-CBC + HMAC-SHA256) for entry encryption
-- Add / view / search / edit / delete entries
+- AES-256-GCM for new vaults; Fernet still unlocks older files
+- HMAC over the file wrapper, fail-closed after a successful decrypt
+- Add / view / search / edit / rename / delete / undelete entries
+- Duplicate-password detection
 - Tags/categories per entry
 - Password history (previous passwords kept on edit)
 - Secure password generator (length + character class options)
@@ -16,15 +19,16 @@ Features
 - Auto-lock after inactivity timeout
 - Failed-unlock lockout with exponential backoff
 - Encrypted export / import for backups
-- Vault file integrity check
+- Doctor and stats commands
 - Interactive menu OR one-shot CLI subcommands
-- Best-effort secure wipe of sensitive strings in memory
+- Best-effort secure wipe of the derived key on lock
 
 Usage
 -----
     python pwmanager.py                    # interactive menu
     python pwmanager.py add github         # one-shot add
     python pwmanager.py gen --length 24    # generate a password
+    python pwmanager.py totp github        # print a live TOTP code
     python pwmanager.py --help             # full help
 
 Vault file lives next to this script as `vault.json` unless --vault is given.
@@ -48,8 +52,10 @@ import time
 from dataclasses import dataclass, field, asdict
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from cryptography.exceptions import InvalidTag
 from cryptography.fernet import Fernet, InvalidToken
 from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
 # ----- Optional dependencies (graceful fallback) -----
@@ -70,10 +76,15 @@ except ImportError:
 # Constants
 # =============================================================================
 
-VAULT_VERSION = 2
+VAULT_VERSION = 3
 DEFAULT_VAULT_PATH = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "vault.json"
 )
+
+CIPHER_FERNET = "fernet"
+CIPHER_AESGCM = "aes256gcm"
+CURRENT_CIPHER = CIPHER_AESGCM
+GCM_NONCE_SIZE = 12
 
 # Argon2id parameters (sensible defaults — adjust higher for slower/stronger)
 ARGON2_TIME_COST = 3
@@ -85,10 +96,12 @@ PBKDF2_ITERATIONS = 600_000
 
 SALT_SIZE = 16
 KEY_SIZE = 32
+HISTORY_CAP = 10
 
 AUTOLOCK_SECONDS = 300       # 5 minutes idle
 CLIPBOARD_CLEAR_SECONDS = 20
 MAX_UNLOCK_ATTEMPTS = 5
+FILE_MODE = 0o600
 
 # ANSI colors (auto-disabled if not a TTY)
 class C:
@@ -175,17 +188,52 @@ def derive_key(master_password: str, salt: bytes, kdf: str = "auto") -> Tuple[by
     return base64.urlsafe_b64encode(raw), kdf
 
 
-def encrypt_bytes(data: bytes, key: bytes) -> bytes:
-    return Fernet(key).encrypt(data)
+def _raw_key(key: bytes) -> bytes:
+    """32-byte key inside the Fernet-compatible urlsafe-b64 wrapper."""
+    return base64.urlsafe_b64decode(key)
 
 
-def decrypt_bytes(token: bytes, key: bytes) -> bytes:
-    return Fernet(key).decrypt(token)
+def encrypt_bytes(data: bytes, key: bytes, cipher: str = CURRENT_CIPHER) -> str:
+    if cipher == CIPHER_FERNET:
+        return Fernet(key).encrypt(data).decode("ascii")
+    if cipher == CIPHER_AESGCM:
+        nonce = os.urandom(GCM_NONCE_SIZE)
+        ct = AESGCM(_raw_key(key)).encrypt(nonce, data, None)
+        return base64.b64encode(nonce + ct).decode("ascii")
+    raise ValueError(f"Unknown cipher: {cipher}")
+
+
+def decrypt_bytes(token: str, key: bytes, cipher: str = CURRENT_CIPHER) -> bytes:
+    try:
+        if cipher == CIPHER_FERNET:
+            return Fernet(key).decrypt(token.encode("ascii"))
+        if cipher == CIPHER_AESGCM:
+            blob = base64.b64decode(token)
+            if len(blob) < GCM_NONCE_SIZE + 16:
+                raise InvalidToken("ciphertext too short")
+            nonce, ct = blob[:GCM_NONCE_SIZE], blob[GCM_NONCE_SIZE:]
+            return AESGCM(_raw_key(key)).decrypt(nonce, ct, None)
+        raise ValueError(f"Unknown cipher: {cipher}")
+    except (InvalidToken, InvalidTag, ValueError) as exc:
+        if isinstance(exc, ValueError) and str(exc).startswith("Unknown cipher"):
+            raise
+        raise InvalidToken("Decryption failed") from exc
 
 
 def file_hmac(payload: dict, key: bytes) -> str:
-    """HMAC over the salt+vault fields for tamper detection."""
-    msg = (payload["salt"] + "|" + payload["vault"]).encode("utf-8")
+    """HMAC over the wrapper fields so salt/kdf/cipher swaps are visible."""
+    version = int(payload.get("version", 1))
+    if version >= 3:
+        parts = [
+            str(payload.get("version", "")),
+            str(payload.get("kdf", "")),
+            str(payload.get("cipher", CIPHER_FERNET)),
+            payload["salt"],
+            payload["vault"],
+        ]
+        msg = "|".join(parts).encode("utf-8")
+    else:
+        msg = (payload["salt"] + "|" + payload["vault"]).encode("utf-8")
     return hmac.new(key, msg, hashlib.sha256).hexdigest()
 
 
@@ -296,13 +344,18 @@ def strength_label(bits: float) -> str:
 # TOTP (RFC 6238)
 # =============================================================================
 
-def totp_now(secret_b32: str, digits: int = 6, period: int = 30) -> str:
-    """Generate the current TOTP code from a base32 secret."""
+def totp_now(
+    secret_b32: str,
+    digits: int = 6,
+    period: int = 30,
+    now: Optional[float] = None,
+) -> str:
+    """Generate a TOTP code from a base32 secret. `now` is for tests."""
     try:
         key = base64.b32decode(secret_b32.upper().replace(" ", ""), casefold=True)
     except Exception as e:
         raise ValueError(f"Invalid TOTP secret: {e}")
-    counter = int(time.time() // period)
+    counter = int((time.time() if now is None else now) // period)
     msg = counter.to_bytes(8, "big")
     h = hmac.new(key, msg, hashlib.sha1).digest()
     offset = h[-1] & 0x0F
@@ -361,28 +414,63 @@ class Vault:
         self.key: Optional[bytes] = None
         self.entries: Dict[str, Entry] = {}
         self.kdf_used: str = ""
+        self.cipher: str = CURRENT_CIPHER
+        self.version: int = VAULT_VERSION
+        self.hmac_present: bool = False
         self.last_activity: float = time.time()
+        self._trash: Optional[Tuple[str, Entry]] = None
 
     # ---- file IO ----
 
     def exists(self) -> bool:
         return os.path.exists(self.path)
 
-    def create(self, master_password: str, kdf: str = "auto") -> None:
-        salt = generate_salt()
-        key, kdf_used = derive_key(master_password, salt, kdf)
-        ciphertext = encrypt_bytes(json.dumps({}).encode("utf-8"), key)
+    def _pack_inner(self) -> bytes:
+        trash = None
+        if self._trash:
+            trash = {"name": self._trash[0], "entry": self._trash[1].to_dict()}
+        return json.dumps({
+            "entries": {name: e.to_dict() for name, e in self.entries.items()},
+            "trash": trash,
+        }).encode("utf-8")
+
+    def _unpack_inner(self, raw: Any) -> None:
+        if isinstance(raw, dict) and "entries" in raw and isinstance(raw["entries"], dict):
+            entries_raw = raw["entries"]
+            trash_raw = raw.get("trash")
+        elif isinstance(raw, dict):
+            entries_raw = raw
+            trash_raw = None
+        else:
+            raise ValueError("Vault payload is not a JSON object.")
+        self.entries = {name: Entry.from_dict(d) for name, d in entries_raw.items()}
+        self._trash = None
+        if isinstance(trash_raw, dict) and "name" in trash_raw and "entry" in trash_raw:
+            self._trash = (str(trash_raw["name"]), Entry.from_dict(trash_raw["entry"]))
+
+    def _build_payload(self, key: bytes, kdf_used: str, salt: bytes, cipher: str) -> dict:
         payload = {
             "version": VAULT_VERSION,
             "kdf": kdf_used,
+            "cipher": cipher,
             "salt": base64.b64encode(salt).decode("ascii"),
-            "vault": ciphertext.decode("ascii"),
+            "vault": encrypt_bytes(self._pack_inner(), key, cipher),
         }
         payload["hmac"] = file_hmac(payload, key)
+        return payload
+
+    def create(self, master_password: str, kdf: str = "auto") -> None:
+        salt = generate_salt()
+        key, kdf_used = derive_key(master_password, salt, kdf)
+        self.entries = {}
+        self._trash = None
+        payload = self._build_payload(key, kdf_used, salt, CURRENT_CIPHER)
         self._write(payload)
         self.key = key
         self.kdf_used = kdf_used
-        self.entries = {}
+        self.cipher = CURRENT_CIPHER
+        self.version = VAULT_VERSION
+        self.hmac_present = True
         self.last_activity = time.time()
 
     def unlock(self, master_password: str) -> None:
@@ -396,25 +484,30 @@ class Vault:
 
         try:
             salt = base64.b64decode(payload["salt"])
-            token = payload["vault"].encode("ascii")
+            token = payload["vault"]
             kdf = payload.get("kdf", "pbkdf2")
         except KeyError as e:
             raise ValueError(f"Vault file missing field: {e}")
 
+        version = int(payload.get("version", 1))
+        cipher = payload.get("cipher", CIPHER_FERNET)
         key, _ = derive_key(master_password, salt, kdf)
 
-        # Integrity check (only if hmac field is present — keeps backwards compat)
+        # Decrypt first so a wrong password is InvalidToken, not a tamper error.
+        plaintext = decrypt_bytes(token, key, cipher)
+        if version >= 3 and "hmac" not in payload:
+            raise ValueError("Vault file is missing integrity check.")
         if "hmac" in payload:
             expected = file_hmac(payload, key)
             if not hmac.compare_digest(expected, payload["hmac"]):
-                # Could be wrong password OR tampering — Fernet will tell us which
-                pass
+                raise ValueError("Vault file failed integrity check (tampered or corrupted).")
 
-        plaintext = decrypt_bytes(token, key)  # raises InvalidToken on bad password
-        raw = json.loads(plaintext.decode("utf-8"))
-        self.entries = {name: Entry.from_dict(d) for name, d in raw.items()}
+        self._unpack_inner(json.loads(plaintext.decode("utf-8")))
         self.key = key
         self.kdf_used = kdf
+        self.cipher = cipher
+        self.version = version
+        self.hmac_present = "hmac" in payload
         self.last_activity = time.time()
 
     def save(self) -> None:
@@ -422,16 +515,35 @@ class Vault:
             raise RuntimeError("Vault is locked")
         with open(self.path, "r", encoding="utf-8") as f:
             payload = json.load(f)
-        raw = {name: e.to_dict() for name, e in self.entries.items()}
-        ciphertext = encrypt_bytes(json.dumps(raw).encode("utf-8"), self.key)
-        payload["vault"] = ciphertext.decode("ascii")
-        payload["version"] = VAULT_VERSION
-        payload["hmac"] = file_hmac(payload, self.key)
+        salt = base64.b64decode(payload["salt"])
+        # Mutations rewrite as the current format so older vaults migrate.
+        new_payload = self._build_payload(self.key, self.kdf_used, salt, CURRENT_CIPHER)
+        self._write(new_payload)
+        self.cipher = CURRENT_CIPHER
+        self.version = VAULT_VERSION
+        self.hmac_present = True
+        self.last_activity = time.time()
+
+    def change_master(self, new_password: str, kdf: str = "auto") -> None:
+        """Re-encrypt with a new salt and key without deleting the old file first."""
+        if self.key is None:
+            raise RuntimeError("Vault is locked")
+        salt = generate_salt()
+        key, kdf_used = derive_key(new_password, salt, kdf)
+        payload = self._build_payload(key, kdf_used, salt, CURRENT_CIPHER)
         self._write(payload)
+        if isinstance(self.key, (bytes, bytearray)):
+            secure_wipe(self.key)
+        self.key = key
+        self.kdf_used = kdf_used
+        self.cipher = CURRENT_CIPHER
+        self.version = VAULT_VERSION
+        self.hmac_present = True
         self.last_activity = time.time()
 
     def lock(self) -> None:
         self.entries.clear()
+        self._trash = None
         if isinstance(self.key, (bytes, bytearray)):
             secure_wipe(self.key)
         self.key = None
@@ -440,7 +552,20 @@ class Vault:
         tmp = self.path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(payload, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, FILE_MODE)
         os.replace(tmp, self.path)
+        try:
+            os.chmod(self.path, FILE_MODE)
+        except OSError:
+            pass
+
+    def file_mode(self) -> Optional[int]:
+        try:
+            return stat_mode(self.path)
+        except OSError:
+            return None
 
     # ---- entry ops ----
 
@@ -455,8 +580,43 @@ class Vault:
         self.save()
 
     def delete(self, name: str) -> None:
+        self._trash = (name, self.entries[name])
         del self.entries[name]
         self.save()
+
+    def undelete(self) -> Optional[str]:
+        if not self._trash:
+            return None
+        name, entry = self._trash
+        if name in self.entries:
+            return None
+        self.entries[name] = entry
+        self._trash = None
+        self.save()
+        return name
+
+    def rename(self, old: str, new: str) -> None:
+        if old not in self.entries:
+            raise KeyError(old)
+        if new in self.entries:
+            raise ValueError(f"'{new}' already exists")
+        self.entries[new] = self.entries.pop(old)
+        self.entries[new].updated_at = time.time()
+        self.save()
+
+    def duplicates(self) -> Dict[str, List[str]]:
+        by_pw: Dict[str, List[str]] = {}
+        for name, e in self.entries.items():
+            if e.password:
+                by_pw.setdefault(e.password, []).append(name)
+        return {pw: names for pw, names in by_pw.items() if len(names) > 1}
+
+    def names_reusing(self, password: str, exclude: str = "") -> List[str]:
+        return sorted(
+            name
+            for name, e in self.entries.items()
+            if e.password == password and name != exclude
+        )
 
     def search(self, query: str) -> List[str]:
         q = query.lower()
@@ -469,38 +629,82 @@ class Vault:
                 results.append(name)
         return sorted(results)
 
+    def stats(self) -> Dict[str, Any]:
+        weak = [
+            name
+            for name, e in self.entries.items()
+            if e.password and password_entropy_bits(e.password) < 50
+        ]
+        totp = [name for name, e in self.entries.items() if e.totp_secret]
+        dups = self.duplicates()
+        dup_names = sorted({n for names in dups.values() for n in names})
+        return {
+            "entries": len(self.entries),
+            "weak": weak,
+            "totp": totp,
+            "duplicate_groups": len(dups),
+            "duplicate_names": dup_names,
+            "kdf": self.kdf_used,
+            "cipher": self.cipher,
+            "version": self.version,
+            "hmac": self.hmac_present,
+            "trash": None if not self._trash else self._trash[0],
+        }
+
     # ---- export / import ----
 
     def export_encrypted(self, out_path: str, password: str) -> None:
         salt = generate_salt()
         key, kdf_used = derive_key(password, salt)
-        raw = {name: e.to_dict() for name, e in self.entries.items()}
-        ct = encrypt_bytes(json.dumps(raw).encode("utf-8"), key)
         payload = {
             "version": VAULT_VERSION,
             "kdf": kdf_used,
+            "cipher": CURRENT_CIPHER,
             "salt": base64.b64encode(salt).decode("ascii"),
-            "vault": ct.decode("ascii"),
+            "vault": encrypt_bytes(self._pack_inner(), key, CURRENT_CIPHER),
             "exported_at": time.time(),
         }
-        with open(out_path, "w", encoding="utf-8") as f:
+        payload["hmac"] = file_hmac(payload, key)
+        tmp = out_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump(payload, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, FILE_MODE)
+        os.replace(tmp, out_path)
+        try:
+            os.chmod(out_path, FILE_MODE)
+        except OSError:
+            pass
 
     def import_encrypted(self, in_path: str, password: str, merge: bool = True) -> int:
         with open(in_path, "r", encoding="utf-8") as f:
             payload = json.load(f)
         salt = base64.b64decode(payload["salt"])
         key, _ = derive_key(password, salt, payload.get("kdf", "pbkdf2"))
-        plaintext = decrypt_bytes(payload["vault"].encode("ascii"), key)
+        cipher = payload.get("cipher", CIPHER_FERNET)
+        plaintext = decrypt_bytes(payload["vault"], key, cipher)
+        if "hmac" in payload:
+            expected = file_hmac(payload, key)
+            if not hmac.compare_digest(expected, payload["hmac"]):
+                raise ValueError("Import file failed integrity check.")
         raw = json.loads(plaintext.decode("utf-8"))
+        if isinstance(raw, dict) and "entries" in raw and isinstance(raw["entries"], dict):
+            incoming = raw["entries"]
+        else:
+            incoming = raw
         if not merge:
             self.entries.clear()
         added = 0
-        for name, d in raw.items():
+        for name, d in incoming.items():
             self.entries[name] = Entry.from_dict(d)
             added += 1
         self.save()
         return added
+
+
+def stat_mode(path: str) -> int:
+    return os.stat(path).st_mode & 0o777
 
 
 # =============================================================================
@@ -695,6 +899,9 @@ def cmd_add(vault: Vault, name: Optional[str] = None) -> None:
 
     bits = password_entropy_bits(e.password)
     print(C.dim(f"  Strength: {bits:.0f} bits — {strength_label(bits)}"))
+    reused = vault.names_reusing(e.password, exclude=name)
+    if reused:
+        print(C.yellow(f"  This password is already used by: {', '.join(reused)}"))
 
     tags_raw = prompt("Tags (comma-separated)")
     e.tags = [t.strip() for t in tags_raw.split(",") if t.strip()]
@@ -782,8 +989,7 @@ def cmd_edit(vault: Vault, name: Optional[str] = None) -> None:
     if prompt_yn("Change password?"):
         # Save the old one to history
         e.history.append({"password": e.password, "changed_at": time.time()})
-        # Cap history at 10
-        e.history = e.history[-10:]
+        e.history = e.history[-HISTORY_CAP:]
         if prompt_yn("Generate new?", default=True):
             length = prompt_int("Length", 20)
             try:
@@ -817,7 +1023,7 @@ def cmd_delete(vault: Vault, name: Optional[str] = None) -> None:
     if not prompt_yn(f"Really delete '{name}'?"):
         return
     vault.delete(name)
-    print(C.green(f"Deleted '{name}'.\n"))
+    print(C.green(f"Deleted '{name}'. Undo with undelete before the next delete.\n"))
 
 
 def cmd_generate() -> None:
@@ -876,16 +1082,15 @@ def cmd_import(vault: Vault) -> None:
 
 
 def cmd_change_master(vault: Vault) -> None:
-    print(C.yellow("Changing master password will re-encrypt the vault."))
+    print(C.yellow("Changing master password will re-encrypt the vault in place."))
     current = prompt_secret("Current master password")
     try:
-        # Verify by re-deriving
-        with open(vault.path) as f:
+        with open(vault.path, encoding="utf-8") as f:
             payload = json.load(f)
         salt = base64.b64decode(payload["salt"])
         key, _ = derive_key(current, salt, payload.get("kdf", "pbkdf2"))
-        decrypt_bytes(payload["vault"].encode("ascii"), key)
-    except (InvalidToken, ValueError, FileNotFoundError):
+        decrypt_bytes(payload["vault"], key, payload.get("cipher", CIPHER_FERNET))
+    except (InvalidToken, ValueError, FileNotFoundError, KeyError):
         print(C.red("Wrong password.\n")); return
 
     new1 = prompt_secret("New master password")
@@ -895,13 +1100,152 @@ def cmd_change_master(vault: Vault) -> None:
     if new1 != new2:
         print(C.red("Passwords don't match.\n")); return
 
-    # Re-create vault with new password but same entries
-    entries_backup = vault.entries.copy()
-    os.remove(vault.path)
-    vault.create(new1)
-    vault.entries = entries_backup
-    vault.save()
+    vault.change_master(new1)
     print(C.green("Master password changed.\n"))
+
+
+def cmd_rename(vault: Vault, old: Optional[str] = None, new: Optional[str] = None) -> None:
+    if not old:
+        old = prompt("Entry to rename")
+    if not old:
+        return
+    if old not in vault.entries:
+        print(C.red(f"No entry named '{old}'.\n"))
+        return
+    if not new:
+        new = prompt("New name")
+    if not new:
+        return
+    try:
+        vault.rename(old, new)
+    except ValueError as e:
+        print(C.red(f"{e}\n"))
+        return
+    print(C.green(f"Renamed '{old}' → '{new}'.\n"))
+
+
+def cmd_undelete(vault: Vault) -> None:
+    name = vault.undelete()
+    if not name:
+        print(C.dim("Nothing to undelete.\n"))
+        return
+    print(C.green(f"Restored '{name}'.\n"))
+
+
+def cmd_duplicates(vault: Vault) -> None:
+    groups = vault.duplicates()
+    if not groups:
+        print(C.green("No duplicate passwords.\n"))
+        return
+    print(C.yellow(f"{len(groups)} password(s) reused:"))
+    for names in groups.values():
+        print(f"  • {', '.join(sorted(names))}")
+    print()
+
+
+def cmd_copy(vault: Vault, name: Optional[str] = None) -> None:
+    if not name:
+        name = prompt("Entry to copy")
+    if not name:
+        return
+    e = vault.entries.get(name)
+    if not e:
+        print(C.red(f"No entry named '{name}'.\n"))
+        return
+    if not CLIPBOARD_AVAILABLE:
+        print(C.yellow("Clipboard unavailable. Password:"))
+        print(e.password)
+        return
+    if copy_with_autoclear(e.password):
+        print(C.green(f"Copied '{name}'. Will clear in {CLIPBOARD_CLEAR_SECONDS}s.\n"))
+    else:
+        print(C.red("Clipboard copy failed.\n"))
+
+
+def cmd_totp(vault: Vault, name: Optional[str] = None) -> None:
+    if not name:
+        name = prompt("Entry with TOTP")
+    if not name:
+        return
+    e = vault.entries.get(name)
+    if not e:
+        print(C.red(f"No entry named '{name}'.\n"))
+        return
+    if not e.totp_secret:
+        print(C.red(f"'{name}' has no TOTP secret.\n"))
+        return
+    try:
+        code = totp_now(e.totp_secret)
+        remaining = totp_seconds_remaining()
+    except ValueError as err:
+        print(C.red(f"{err}\n"))
+        return
+    print(code)
+    print(C.dim(f"{remaining}s remaining"), file=sys.stderr)
+
+
+def cmd_stats(vault: Vault) -> None:
+    s = vault.stats()
+    print(C.bold("Vault stats"))
+    print(f"  Entries:   {s['entries']}")
+    print(f"  Version:   {s['version']}")
+    print(f"  KDF:       {s['kdf']}")
+    print(f"  Cipher:    {s['cipher']}")
+    print(f"  HMAC:      {'yes' if s['hmac'] else 'missing'}")
+    print(f"  TOTP:      {len(s['totp'])}")
+    print(f"  Weak:      {len(s['weak'])}")
+    print(f"  Duplicates:{s['duplicate_groups']} group(s)")
+    if s["trash"]:
+        print(f"  Trash:     {s['trash']}")
+    if s["weak"]:
+        print(C.yellow("  Weak entries: " + ", ".join(s["weak"])))
+    if s["duplicate_names"]:
+        print(C.yellow("  Reused on: " + ", ".join(s["duplicate_names"])))
+    print()
+
+
+def cmd_doctor(vault: Vault) -> None:
+    issues: List[str] = []
+    print(C.bold("Doctor"))
+    print(f"  Path:      {vault.path}")
+    if vault.exists():
+        mode = vault.file_mode()
+        mode_txt = oct(mode) if mode is not None else "unknown"
+        print(f"  Mode:      {mode_txt}")
+        if mode is not None and mode & 0o077:
+            issues.append(f"file mode is {oct(mode)}; should be {oct(FILE_MODE)}")
+    else:
+        issues.append("vault file does not exist")
+    print(f"  Version:   {vault.version}")
+    print(f"  KDF:       {vault.kdf_used or '(locked)'}")
+    print(f"  Cipher:    {vault.cipher}")
+    print(f"  HMAC:      {'present' if vault.hmac_present else 'missing'}")
+    print(f"  Argon2:    {'available' if ARGON2_AVAILABLE else 'missing (using PBKDF2)'}")
+    print(f"  Clipboard: {'available' if CLIPBOARD_AVAILABLE else 'missing'}")
+    if vault.key is not None:
+        s = vault.stats()
+        print(f"  Entries:   {s['entries']}")
+        if s["version"] < VAULT_VERSION:
+            issues.append(f"vault is format v{s['version']}; next save upgrades to v{VAULT_VERSION}")
+        if s["cipher"] != CURRENT_CIPHER:
+            issues.append(f"cipher is {s['cipher']}; next save upgrades to {CURRENT_CIPHER}")
+        if not s["hmac"]:
+            issues.append("wrapper HMAC is missing")
+        if s["weak"]:
+            issues.append(f"{len(s['weak'])} weak password(s): {', '.join(s['weak'])}")
+        if s["duplicate_groups"]:
+            issues.append(
+                f"{s['duplicate_groups']} reused password group(s): {', '.join(s['duplicate_names'])}"
+            )
+        if vault.kdf_used != "argon2id" and ARGON2_AVAILABLE:
+            issues.append("vault is still on PBKDF2; changing the master password upgrades to Argon2id")
+    if issues:
+        print(C.yellow("  Issues:"))
+        for item in issues:
+            print(C.yellow(f"    - {item}"))
+    else:
+        print(C.green("  No issues found."))
+    print()
 
 
 # =============================================================================
@@ -919,6 +1263,13 @@ MENU = f"""
   {C.cyan('7')}  export      encrypted export
   {C.cyan('8')}  import      encrypted import
   {C.cyan('9')}  master      change master password
+  {C.cyan('r')}  rename      rename entry
+  {C.cyan('u')}  undelete    restore last deleted entry
+  {C.cyan('d')}  duplicates  reused passwords
+  {C.cyan('c')}  copy        copy password
+  {C.cyan('t')}  totp        live TOTP code
+  {C.cyan('s')}  stats       vault summary
+  {C.cyan('?')}  doctor      health check
   {C.cyan('l')}  lock        lock vault
   {C.cyan('q')}  quit
 """
@@ -946,6 +1297,13 @@ def interactive(vault: Vault) -> None:
             elif choice in ("7", "export"):  cmd_export(vault)
             elif choice in ("8", "import"):  cmd_import(vault)
             elif choice in ("9", "master"):  cmd_change_master(vault)
+            elif choice in ("r", "rename"):  cmd_rename(vault)
+            elif choice in ("u", "undelete"): cmd_undelete(vault)
+            elif choice in ("d", "duplicates", "dup"): cmd_duplicates(vault)
+            elif choice in ("c", "copy"):    cmd_copy(vault)
+            elif choice in ("t", "totp"):    cmd_totp(vault)
+            elif choice in ("s", "stats"):   cmd_stats(vault)
+            elif choice in ("?", "doctor"):  cmd_doctor(vault)
             elif choice in ("l", "lock"):
                 vault.lock()
                 print(C.yellow("Locked."))
@@ -986,6 +1344,17 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--passphrase", action="store_true")
     g.add_argument("--words", type=int, default=5)
 
+    rn = sub.add_parser("rename", help="Rename an entry")
+    rn.add_argument("old")
+    rn.add_argument("new")
+    sub.add_parser("undelete", help="Restore the last deleted entry")
+    sub.add_parser("duplicates", help="List entries that share a password")
+    cp = sub.add_parser("copy", help="Copy an entry password to the clipboard")
+    cp.add_argument("name")
+    tp = sub.add_parser("totp", help="Print a live TOTP code")
+    tp.add_argument("name")
+    sub.add_parser("stats", help="Vault summary")
+    sub.add_parser("doctor", help="Health check")
     sub.add_parser("export")
     sub.add_parser("import")
     sub.add_parser("master")
@@ -1032,6 +1401,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         elif args.command == "edit":     cmd_edit(vault, getattr(args, "name", None))
         elif args.command == "delete":   cmd_delete(vault, getattr(args, "name", None))
         elif args.command == "search":   cmd_search(vault)
+        elif args.command == "rename":   cmd_rename(vault, args.old, args.new)
+        elif args.command == "undelete": cmd_undelete(vault)
+        elif args.command == "duplicates": cmd_duplicates(vault)
+        elif args.command == "copy":     cmd_copy(vault, args.name)
+        elif args.command == "totp":     cmd_totp(vault, args.name)
+        elif args.command == "stats":    cmd_stats(vault)
+        elif args.command == "doctor":   cmd_doctor(vault)
         elif args.command == "export":   cmd_export(vault)
         elif args.command == "import":   cmd_import(vault)
         elif args.command == "master":   cmd_change_master(vault)

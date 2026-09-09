@@ -1,0 +1,22 @@
+# The actual encrypted vault — never commit this
+vault.json
+vault.json.tmp
+vault_export.json
+*.tmp
+
+# Duplicate Finder leftovers
+README (1).md
+"README (1) 2.md"
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# VS Code
+.vscode/
+
+# OS
+.DS_Store
+Thumbs.db
